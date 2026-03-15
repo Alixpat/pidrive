@@ -169,18 +169,130 @@ Installer Tailscale depuis le Play Store. Utiliser un gestionnaire de fichiers c
 
 ## Synchronisation LAN (rsync)
 
-Avant la sauvegarde cloud, une copie locale sur un autre ordinateur du réseau offre une restauration rapide sans dépendre d'Internet.
-
-```
-PiDrive ──rsync over SSH──→ PC / serveur du LAN
-```
-
-### Depuis la machine de destination
-
-Installer rsync si nécessaire :
+rsync permet de synchroniser des fichiers entre machines du réseau via SSH. Installer rsync si nécessaire :
 
 ```bash
 sudo apt install rsync
+```
+
+### Pousser un répertoire local vers le PiDrive
+
+Certains répertoires locaux peuvent contenir des fichiers appartenant à root (chroots, conteneurs Docker, environnements de build). Pour que rsync puisse tout lire, il faut le lancer avec `sudo`. L'option `-e "ssh -i ..."` force l'utilisation de la clé SSH de l'utilisateur courant (sinon sudo chercherait celle de root).
+
+Les options `--no-owner --no-group` font que tous les fichiers arrivent sur le PiDrive en tant que l'utilisateur SSH de destination (ex. `pi:pi`), quel que soit leur propriétaire d'origine. Le contenu et les permissions (`rwxr-xr-x`) sont conservés, seuls propriétaire et groupe sont remplacés.
+
+```bash
+sudo rsync -avz --delete --no-owner --no-group \
+  -e "ssh -i /home/<user>/.ssh/<clé>" \
+  ~/Documents/ \
+  <user>@<IP_LAN>:/media/pidrive/documents/
+```
+
+> Remplacer `/home/<user>/.ssh/<clé>` par le chemin de la clé SSH (ex. `id_ed25519`).
+
+Quelques variantes :
+
+```bash
+# Pousser sans --delete (ne supprime rien sur le PiDrive, accumulation)
+sudo rsync -avz --no-owner --no-group \
+  -e "ssh -i /home/<user>/.ssh/<clé>" \
+  ~/Photos/ \
+  <user>@<IP_LAN>:/media/pidrive/photos/
+
+# Pousser plusieurs répertoires d'un coup
+sudo rsync -avz --delete --no-owner --no-group \
+  -e "ssh -i /home/<user>/.ssh/<clé>" \
+  ~/Documents/ \
+  ~/Photos/ \
+  ~/Projets/ \
+  <user>@<IP_LAN>:/media/pidrive/
+```
+
+> Attention au sens de `--delete` : ici, c'est le PiDrive (destination) qui perd les fichiers absents de la source locale. S'assurer que le PC contient bien la version de référence avant de lancer avec `--delete`.
+
+Pour un dry-run (simuler sans rien modifier) :
+
+```bash
+sudo rsync -avzn --delete --no-owner --no-group \
+  -e "ssh -i /home/<user>/.ssh/<clé>" \
+  ~/Documents/ \
+  <user>@<IP_LAN>:/media/pidrive/documents/
+```
+
+> L'option `-n` (ou `--dry-run`) affiche ce qui serait transféré ou supprimé sans rien exécuter.
+
+#### Autoriser sudo sans mot de passe pour rsync
+
+Nécessaire pour l'automatisation par cron (pas de prompt interactif) :
+
+```bash
+sudo visudo -f /etc/sudoers.d/rsync-pidrive
+```
+
+Ajouter :
+
+```
+<user> ALL=(root) NOPASSWD: /usr/bin/rsync
+```
+
+> Cela autorise uniquement la commande `rsync` en sudo sans mot de passe, pas un accès root complet.
+
+#### Automatisation (cron côté PC)
+
+Créer un script de synchronisation :
+
+```bash
+export RSYNC_USER=<user>
+export RSYNC_HOST=<IP_LAN>
+export RSYNC_SSH_KEY=/home/<user>/.ssh/<clé>
+export RSYNC_TAG=rsync-to-pidrive
+
+mkdir -p ~/.local/bin
+tee ~/.local/bin/rsync-to-pidrive.sh << SCRIPT
+#!/bin/bash
+TAG="${RSYNC_TAG}"
+logger -t \$TAG "Début de la synchronisation vers le PiDrive"
+sudo rsync -az --delete --no-owner --no-group \
+  -e "ssh -i ${RSYNC_SSH_KEY}" \
+  ~/Documents/ \
+  ~/Photos/ \
+  ~/Projets/ \
+  ${RSYNC_USER}@${RSYNC_HOST}:/media/pidrive/ 2>&1 | logger -t \$TAG
+if [ \${PIPESTATUS[0]} -eq 0 ]; then
+  logger -t \$TAG "Synchronisation terminée avec succès"
+else
+  logger -t \$TAG "ERREUR : synchronisation échouée (code \${PIPESTATUS[0]})"
+fi
+SCRIPT
+chmod +x ~/.local/bin/rsync-to-pidrive.sh
+```
+
+> Adapter les répertoires source (`~/Documents/`, `~/Photos/`, `~/Projets/`) selon le besoin.
+
+```bash
+crontab -e
+```
+
+Ajouter :
+
+```
+0 2 * * 0,2-6 /home/<user>/.local/bin/rsync-to-pidrive.sh
+```
+
+> Planifié à 02h00 tous les jours sauf le lundi (`0,2-6` = dimanche, mardi à samedi). Le lundi à 02h00 est réservé à la sauvegarde du PiDrive vers un autre PC.
+
+Consulter les logs :
+
+```bash
+sudo journalctl -t rsync-to-pidrive
+```
+
+### Sauvegarder le PiDrive vers un PC du LAN
+
+Copie miroir de l'intégralité du PiDrive sur un autre ordinateur du réseau, pour une restauration rapide sans dépendre d'Internet.
+
+```
+PiDrive ──rsync over SSH──→ PC / serveur du LAN
 ```
 
 Créer le répertoire de destination (même chemin que sur le Pi) :
@@ -190,7 +302,7 @@ sudo mkdir -p /media/pidrive
 sudo chown $USER:$USER /media/pidrive
 ```
 
-Lancer la synchronisation **depuis le PC** qui reçoit la copie, en tirant l'intégralité du PiDrive via SSH :
+Lancer la synchronisation **depuis le PC** qui reçoit la copie :
 
 ```bash
 rsync -avz --delete \
@@ -211,6 +323,34 @@ Options :
 
 ### Automatisation (cron côté PC)
 
+Créer un script de synchronisation :
+
+```bash
+export RSYNC_USER=<user>
+export RSYNC_HOST=<IP_LAN>
+export RSYNC_SRC=/media/pidrive/
+export RSYNC_DST=/media/pidrive/
+export RSYNC_TAG=rsync-pidrive
+
+mkdir -p ~/.local/bin
+tee ~/.local/bin/rsync-pidrive.sh << SCRIPT
+#!/bin/bash
+TAG="${RSYNC_TAG}"
+logger -t \$TAG "Début de la synchronisation"
+rsync -az --delete ${RSYNC_USER}@${RSYNC_HOST}:${RSYNC_SRC} ${RSYNC_DST} 2>&1 | logger -t \$TAG
+if [ \${PIPESTATUS[0]} -eq 0 ]; then
+  logger -t \$TAG "Synchronisation terminée avec succès"
+else
+  logger -t \$TAG "ERREUR : synchronisation échouée (code \${PIPESTATUS[0]})"
+fi
+SCRIPT
+chmod +x ~/.local/bin/rsync-pidrive.sh
+```
+
+> `PIPESTATUS[0]` récupère le code retour de rsync (et non celui de la commande suivante dans le pipe).
+
+Planifier l'exécution :
+
 ```bash
 crontab -e
 ```
@@ -218,20 +358,17 @@ crontab -e
 Ajouter :
 
 ```
-0 2 * * * rsync -az --delete <user>@<IP_LAN>:/media/pidrive/ /media/pidrive/ 2>&1 | logger -t rsync-pidrive
+0 2 * * 1 /home/<user>/.local/bin/rsync-pidrive.sh
 ```
 
 Décomposition :
 
-- `0 2 * * *` → tous les jours à 02h00 (minute 0, heure 2, tous les jours/mois/semaines)
-- `rsync -az --delete` → synchronisation en mode archive, compressée, sans `-v` pour ne pas inonder les logs
-- `2>&1` → redirige les erreurs (stderr) vers la sortie standard (stdout)
-- `| logger -t rsync-pidrive` → envoie la sortie dans le journal système avec le tag `rsync-pidrive`
+- `0 2 * * 1` → tous les lundis à 02h00 (minute 0, heure 2, tous les jours du mois, tous les mois, lundi)
 
 Consulter les logs :
 
 ```bash
-journalctl -t rsync-pidrive
+sudo journalctl -t rsync-pidrive
 ```
 
 > L'authentification par clé SSH est nécessaire pour l'automatisation. Copier la clé publique sur le Pi : `ssh-copy-id <user>@<IP_LAN>`.
